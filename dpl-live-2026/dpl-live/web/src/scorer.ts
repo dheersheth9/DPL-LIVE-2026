@@ -30,39 +30,76 @@ async function matchFlow(root: HTMLElement, id: string) {
   try { rules = JSON.parse(localStorage.getItem('dpl:rules') || '') || DEFAULT_RULES; } catch { /* */ }
   const mt = await api('/api/scorer/matches'); if (mt.ok) { teams = mt.data.teams; rules = mt.data.rules; try { localStorage.setItem('dpl:rules', JSON.stringify(rules)); localStorage.setItem('dpl:teams', JSON.stringify(teams)); } catch { /* */ } } else { try { teams = JSON.parse(localStorage.getItem('dpl:teams') || '[]'); } catch { /* */ } }
   const full = await api(`/api/match/${id}/full`);
-  if (full.ok) { fixture = full.data.fixture; if (full.data.setup) { loc.setup = full.data.setup; loc.confirmed = full.data.events; saveLocal(id, loc); } }
+  if (full.ok) {
+    fixture = full.data.fixture;
+    if (full.data.setup) { loc.setup = full.data.setup; loc.confirmed = full.data.events; saveLocal(id, loc); }
+    else if (loc.setup || loc.confirmed.length || loc.pending.length) { loc = { confirmed: [], pending: [] }; saveLocal(id, loc); } // organizer reset this match: forget the old local copy so setup starts fresh
+  }
   else if (!loc.setup) { root.innerHTML = `<main class="pad"><a class="back" href="#/score">← Matches</a><p class="empty">${esc(full.data.error || 'Cannot load match')} </p></main>`; return; }
   else fixture = { id, teams: loc.setup.teams, status: 'live' };
   if (!loc.setup) return setupScreen(root, id, fixture, teams);
   return console_(root, id, fixture, teams, loc, rules);
 }
 
-// ---------- setup ----------
+// ---------- setup (step-by-step) ----------
+// Flow: 1 toss winner -> 2 what they chose -> 3 squads -> 4 batting order (who goes to the pitch, in order) -> 5 scorer rep & start
 function setupScreen(root: HTMLElement, id: string, fixture: any, teams: any[]) {
   if (fixture.status === 'completed') { root.innerHTML = '<main class="pad"><a class="back" href="#/score">← Matches</a><p class="empty">This match is completed.</p></main>'; return; }
   const T = fixture.teams.map((t: string) => teams.find(x => x.id === t));
   const sel: Record<string, string[]> = {}, rep: Record<string, Set<string>> = {}, run: Record<string, Set<string>> = {};
   for (const t of T) { sel[t.id] = t.players.length === 9 ? t.players.map((p: any) => p.id) : []; rep[t.id] = new Set(); run[t.id] = new Set(); }
-  let toss = T[0].id, decision = 'bat', scorerRep = '';
+  let toss = '', decision = '', scorerRep = '', step = 1;
+  const tm = (tid: string) => T.find((t: any) => t.id === tid);
+  const other = (tid: string) => T.find((t: any) => t.id !== tid).id;
+  const firstTeam = () => decision === 'bat' ? toss : other(toss);
+  const genderOf = (pid: string) => { for (const t of T) { const p = t.players.find((x: any) => x.id === pid); if (p) return p.gender; } return 'M'; };
+  const squadErrs = (t: any) => validateSquad(sel[t.id].map(pid => ({ ...t.players.find((p: any) => p.id === pid), replacement: rep[t.id].has(pid) })));
+  const allValid = () => T.every((t: any) => squadErrs(t).length === 0);
+  // spread the ladies through the order instead of leaving them all at the end
+  const mix = (tid: string) => {
+    const arr = sel[tid], n = arr.length; const f = arr.filter(p => genderOf(p) === 'F'), m = arr.filter(p => genderOf(p) !== 'F');
+    const pos = new Set(f.map((_, k) => Math.min(n - 1, Math.floor((k + 0.5) * n / f.length))));
+    let fi = 0, mi = 0; sel[tid] = arr.map((_, k) => pos.has(k) ? f[fi++] : m[mi++]);
+  };
   const draw = () => {
-    const first = decision === 'bat' ? toss : T.find((t: any) => t.id !== toss).id;
-    root.innerHTML = `<header class="top"><a class="back" href="#/score">← Matches</a><b>Match setup</b><span></span></header><main class="setup">
-    <div class="card"><h3>Toss</h3><div class="row"><select id="toss" aria-label="Toss winner">${T.map((t: any) => `<option value="${t.id}" ${toss === t.id ? 'selected' : ''}>${esc(t.name)} won the toss</option>`).join('')}</select>
-    <select id="dec" aria-label="Decision"><option value="bat" ${decision === 'bat' ? 'selected' : ''}>and chose to bat</option><option value="field" ${decision === 'field' ? 'selected' : ''}>and chose to field</option></select></div></div>
-    ${T.map((t: any) => { const players: Player[] = sel[t.id].map(pid => ({ ...t.players.find((p: any) => p.id === pid), replacement: rep[t.id].has(pid) })); const errs = validateSquad(players);
-      return `<div class="card"><h3>${esc(t.name)} — playing squad</h3><p class="hint">Exactly 6 Gents + 3 Ladies. Tap to select.</p><div class="pick">${t.players.map((p: any) => `<label class="pk ${sel[t.id].includes(p.id) ? 'on' : ''}"><input type="checkbox" data-t="${t.id}" data-p="${p.id}" ${sel[t.id].includes(p.id) ? 'checked' : ''}>${esc(p.name)} <small>${p.gender === 'M' ? 'Gent' : 'Lady'}</small>${sel[t.id].includes(p.id) ? `<button type="button" class="rp ${rep[t.id].has(p.id) ? 'on' : ''}" data-rep="${t.id}|${p.id}" aria-label="Replacement player">Repl</button><button type="button" class="rp ${run[t.id].has(p.id) ? 'on' : ''}" data-run="${t.id}|${p.id}" aria-label="Runner allotted">Runner</button>` : ''}</label>`).join('')}</div>
-      ${errs.length ? `<p class="err">${errs.map(esc).join('<br>')}</p>` : '<p class="okmsg">Squad valid ✓</p>'}
-      <h4>Batting order (one over each)</h4><ol class="order">${sel[t.id].map((pid, k) => `<li>${esc(t.players.find((p: any) => p.id === pid).name)}<span><button type="button" class="mv" data-mv="${t.id}|${k}|-1" aria-label="Move up">▲</button><button type="button" class="mv" data-mv="${t.id}|${k}|1" aria-label="Move down">▼</button></span></li>`).join('')}</ol></div>`; }).join('')}
-    <div class="card"><label>Batting team's scoring representative (rulebook: compulsory)<input id="rep" value="${esc(scorerRep)}" placeholder="Name"></label></div>
-    <button class="btn primary big" id="start">Save setup &amp; open scoring</button><p class="hint">Batting first: <b>${esc(T.find((t: any) => t.id === first).name)}</b></p></main>`;
-    $('#toss')!.addEventListener('change', e => { toss = (e.target as HTMLSelectElement).value; draw(); }); $('#dec')!.addEventListener('change', e => { decision = (e.target as HTMLSelectElement).value; draw(); });
-    $('#rep')!.addEventListener('input', e => { scorerRep = (e.target as HTMLInputElement).value; });
+    const head = `<header class="top"><a class="back" href="#/score">← Matches</a><b>Match setup</b><span></span></header>`;
+    const prog = `<p class="hint">Step ${step} of 5</p>`;
+    const back = step > 1 ? '<button class="btn ghost" id="back">Back</button>' : '';
+    let body = '';
+    if (step === 1) {
+      body = `<div class="card"><h3>Who won the toss?</h3><div class="optlist">${T.map((t: any) => `<button class="btn opt wide" data-toss="${t.id}">${esc(t.name)}</button>`).join('')}</div></div>`;
+    } else if (step === 2) {
+      body = `<div class="card"><h3>${esc(tm(toss).name)} won the toss.<br>What did they choose?</h3><div class="optlist"><button class="btn opt wide" data-dec="bat">Chose to BAT</button><button class="btn opt wide" data-dec="field">Chose to FIELD (bowl first)</button></div></div><div class="row">${back}</div>`;
+    } else if (step === 3) {
+      body = `<div class="card"><p>${esc(tm(toss).name)} won the toss and chose to <b>${decision === 'bat' ? 'bat' : 'field'}</b>. <b>${esc(tm(firstTeam()).name)}</b> bat first.</p></div>` +
+        T.map((t: any) => { const errs = squadErrs(t);
+          return `<div class="card"><h3>${esc(t.name)} — playing squad</h3><p class="hint">Exactly 6 Gents + 3 Ladies. Tap to select.</p><div class="pick">${t.players.map((p: any) => `<label class="pk ${sel[t.id].includes(p.id) ? 'on' : ''}"><input type="checkbox" data-t="${t.id}" data-p="${p.id}" ${sel[t.id].includes(p.id) ? 'checked' : ''}>${esc(p.name)} <small>${p.gender === 'M' ? 'Gent' : 'Lady'}</small>${sel[t.id].includes(p.id) ? `<button type="button" class="rp ${rep[t.id].has(p.id) ? 'on' : ''}" data-rep="${t.id}|${p.id}" aria-label="Replacement player">Repl</button><button type="button" class="rp ${run[t.id].has(p.id) ? 'on' : ''}" data-run="${t.id}|${p.id}" aria-label="Runner allotted">Runner</button>` : ''}</label>`).join('')}</div>${errs.length ? `<p class="err">${errs.map(esc).join('<br>')}</p>` : '<p class="okmsg">Squad valid ✓</p>'}</div>`; }).join('') +
+        `<div class="row">${back}<button class="btn primary" id="next">Next: batting order</button></div>`;
+    } else if (step === 4) {
+      body = `<div class="card"><p>Set the order batters come to the pitch (one over each). Each over's bowler will be of the same gender as the batter, so <b>mix Gents and Ladies</b> here to avoid all Gents first and then all Ladies.</p></div>` +
+        T.map((t: any) => `<div class="card"><h3>${esc(t.name)}${t.id === firstTeam() ? ' <small>(bats first)</small>' : ''}</h3><ol class="order">${sel[t.id].map((pid, k) => `<li>${esc(t.players.find((p: any) => p.id === pid).name)} <small>${genderOf(pid) === 'M' ? 'Gent' : 'Lady'}</small><span><button type="button" class="mv" data-mv="${t.id}|${k}|-1" aria-label="Move up">▲</button><button type="button" class="mv" data-mv="${t.id}|${k}|1" aria-label="Move down">▼</button></span></li>`).join('')}</ol><button type="button" class="btn small ghost" data-mix="${t.id}">Mix Gents &amp; Ladies</button></div>`).join('') +
+        `<div class="row">${back}<button class="btn primary" id="next">Next</button></div>`;
+    } else {
+      body = `<div class="card"><h3>Ready</h3><p>${esc(tm(toss).name)} won the toss and chose to ${decision === 'bat' ? 'bat' : 'field'}.<br>Batting first: <b>${esc(tm(firstTeam()).name)}</b></p></div>
+      <div class="card"><label>Batting team's scoring representative (rulebook: compulsory)<input id="rep" value="${esc(scorerRep)}" placeholder="Name"></label></div>
+      <div class="row">${back}<button class="btn primary big" id="start">Save setup &amp; open scoring</button></div>`;
+    }
+    root.innerHTML = `${head}<main class="setup">${prog}${body}</main>`;
+    $('#back')?.addEventListener('click', () => { step--; draw(); });
+    $$('[data-toss]').forEach(b => b.addEventListener('click', () => { toss = b.dataset.toss!; decision = ''; step = 2; draw(); }));
+    $$('[data-dec]').forEach(b => b.addEventListener('click', () => { decision = b.dataset.dec!; step = 3; draw(); }));
     $$('input[data-p]').forEach(i => i.addEventListener('change', () => { const t = i.dataset.t!, p = i.dataset.p!; const inp = i as HTMLInputElement; if (inp.checked) sel[t].push(p); else { sel[t] = sel[t].filter(x => x !== p); rep[t].delete(p); run[t].delete(p); } draw(); }));
     $$('[data-rep]').forEach(b => b.addEventListener('click', e => { e.preventDefault(); const [t, p] = b.dataset.rep!.split('|'); rep[t].has(p) ? rep[t].delete(p) : rep[t].add(p); draw(); }));
     $$('[data-run]').forEach(b => b.addEventListener('click', e => { e.preventDefault(); const [t, p] = b.dataset.run!.split('|'); if (run[t].has(p)) run[t].delete(p); else if (run[t].size < 2) run[t].add(p); else toast('Maximum 2 runners per team', 'error'); draw(); }));
     $$('[data-mv]').forEach(b => b.addEventListener('click', () => { const [t, k, d] = b.dataset.mv!.split('|'); const i = +k, j = i + +d; if (j < 0 || j >= sel[t].length) return; [sel[t][i], sel[t][j]] = [sel[t][j], sel[t][i]]; draw(); }));
-    $('#start')!.addEventListener('click', async () => {
-      const body = { squadIds: sel, replacements: Object.fromEntries(Object.entries(rep).map(([k, v]) => [k, [...v]])), runnerFor: Object.fromEntries(Object.entries(run).map(([k, v]) => [k, [...v]])), battingOrder: sel, battingFirst: first, toss: { winner: toss, decision }, scorerRep };
+    $$('[data-mix]').forEach(b => b.addEventListener('click', () => { mix(b.dataset.mix!); draw(); }));
+    $('#rep')?.addEventListener('input', e => { scorerRep = (e.target as HTMLInputElement).value; });
+    $('#next')?.addEventListener('click', () => {
+      if (step === 3 && !allValid()) { toast('Both squads must be exactly 6 Gents + 3 Ladies', 'error'); return; }
+      step++; draw(); window.scrollTo(0, 0);
+    });
+    $('#start')?.addEventListener('click', async () => {
+      const body = { squadIds: sel, replacements: Object.fromEntries(Object.entries(rep).map(([k, v]) => [k, [...v]])), runnerFor: Object.fromEntries(Object.entries(run).map(([k, v]) => [k, [...v]])), battingOrder: sel, battingFirst: firstTeam(), toss: { winner: toss, decision }, scorerRep };
       const r = await api(`/api/match/${id}/setup`, body); if (!r.ok) { toast(r.data.error || 'Setup failed', 'error'); return; }
       location.hash = '#/score/match/' + id; setTimeout(() => location.reload(), 50);
     });
@@ -71,7 +108,7 @@ function setupScreen(root: HTMLElement, id: string, fixture: any, teams: any[]) 
 
 // ---------- live console ----------
 function console_(root: HTMLElement, id: string, fixture: any, teams: any[], loc: Local, rules: Rules) {
-  const setup = loc.setup!; let busy = false, online = navigator.onLine, flushing = false; let chosenBowler: string | null = null, chosenBatter: string | null = null, runnerOn = false;
+  const setup = loc.setup!; let busy = false, online = navigator.onLine, flushing = false; let chosenBowler: string | null = null, chosenBatter: string | null = null, runnerOn = false, batterOkKey: string | null = null;
   const nm = (tid: string) => teams.find(t => t.id === tid)?.name || tid;
   const pn = (pid: string) => { for (const t of setup.teams) { const p = setup.squads[t].find(x => x.id === pid); if (p) return p; } return null; };
   let st!: MatchState; let state: MatchState;
@@ -113,6 +150,7 @@ function console_(root: HTMLElement, id: string, fixture: any, teams: any[], loc
     const batterId = so ? (i && !i.complete ? i.currentBatter || chosenBatter : chosenBatter) : i?.currentBatter; const batter = batterId ? pn(batterId) : null;
     const needBowler = !done && st.status !== 'tied_needs_decision' && (!i || !i.complete || SOstart) && !(i && i.currentBowler) && !chosenBowler;
     const needBatter = so && !done && st.status !== 'tied_needs_decision' && !batterId;
+    const needBatterOk = !done && !so && !!i && !i.complete && !!i.currentBatter && needBowler && batterOkKey !== `${i.no}:${i.overNo}`;
     const bowlerNow = i?.currentBowler || chosenBowler; const bowl = i?.bowl.find(b => b.id === bowlerNow); const bat = i?.bat.find(b => b.id === batterId);
     const ladiesStart = batter?.gender === 'F' && i && i.ballsInOver === 0 && i.balls.length >= 0 && !done;
     const overBalls = i ? i.balls.filter(b => b.over === i.overNo) : [];
@@ -129,7 +167,7 @@ function console_(root: HTMLElement, id: string, fixture: any, teams: any[], loc
       <div class="sc-rates"><span>CRR ${i.crr.toFixed(2)}</span>${i.target !== undefined ? `<span>Target ${i.target}</span><span>Need ${Math.max(i.need ?? 0, 0)} / ${i.ballsLeft}b</span><span>RRR ${i.rrr !== undefined ? i.rrr.toFixed(2) : '–'}</span>` : `<span>${i.ballsLeft} balls left</span>`}</div>` : `<div class="sc-main"><b>${first ? '' : 'Ready'}</b></div>`}</section>
      ${done ? doneBox() : st.status === 'tied_needs_decision' ? '<div class="flag warn block">Super Over tied. The organizer must decide the winner.</div>' : ''}
      ${st.status === 'super_over' && !done ? '<div class="flag fh block">MATCH TIED — SUPER OVER</div>' : ''}
-     ${needBatter ? batterPicker() : needBowler && !done ? `<div class="card pick-b"><h3>${batter ? `Bowler for ${esc(batter.name)} (${batter.gender === 'M' ? 'Gent' : 'Lady'})` : 'Select bowler'}</h3><div class="bgrid">${bowlersList.map(p => `<button class="btn bo" data-bw="${p.id}">${esc(p.name)}</button>`).join('') || '<p class="muted">No eligible bowler left</p>'}</div></div>` : !done && i && !i.complete ? `
+     ${needBatter ? batterPicker() : needBatterOk ? batterOkCard() : needBowler && !done ? `<div class="card pick-b"><h3>${batter ? `Who is bowling to ${esc(batter.name)} (${batter.gender === 'M' ? 'Gent' : 'Lady'})?` : 'Select bowler'}</h3><div class="bgrid">${bowlersList.map(p => `<button class="btn bo" data-bw="${p.id}">${esc(p.name)}</button>`).join('') || '<p class="muted">No eligible bowler left</p>'}</div></div>` : !done && i && !i.complete ? `
      <section class="who"><div><small>Batter${i.superOver ? '' : ` · over ${i.overNo + 1} of ${i.maxOvers}`}</small><b>${esc(batter?.name || '—')}</b><span class="num">${bat ? `${bat.runs} (${bat.balls})${bat.deductions ? ' −' + bat.deductions : ''}` : '0 (0)'}</span></div><div><small>Bowler</small><b>${esc(pn(bowlerNow || '')?.name || '—')}</b><span class="num">${bowl ? `${bowl.runs}-${bowl.wickets}` : '0-0'} · ${6 - (i.ballsInOver)} left</span></div></section>
      <div class="flags">${i.freeHit ? '<span class="flag fh">FREE HIT — no field change</span>' : ''}${pn(bowlerNow || '')?.gender === 'F' ? `<span class="flag info">Wides ${i.wideInOver}/${rules.maxWidesFemale}${i.wideInOver >= rules.maxWidesFemale ? ' — next wide = dead ball' : ''}</span>` : ''}${i.bouncersInOver ? `<span class="flag warn">Bouncers ${i.bouncersInOver} — next = no-ball</span>` : ''}${runnerOk ? `<button class="flag info tg ${runnerOn ? 'on' : ''}" id="runner">Runner ${runnerOn ? 'ON (max 1 run)' : 'off'}</button>` : ''}${ladiesStart ? '<span class="flag info">Ladies batting: 5 in front (keeper + 2 ladies + 2), 3 behind</span>' : ''}</div>
      <div class="chips" aria-label="This over">${overBalls.map(b => `<span class="chip ${chipC(b.label)}${b.legal ? '' : ' illegal'}">${esc(b.label)}</span>`).join('') || '<span class="muted">New over</span>'}</div>
@@ -148,6 +186,10 @@ function console_(root: HTMLElement, id: string, fixture: any, teams: any[], loc
     if (i && !so) return i.eligibleBowlers.map(b => pn(b)!).filter(Boolean);
     return setup.squads[ft].filter(p => !bp || p.gender === bp.gender);
   }
+  function batterOkCard() {
+    const i = curInn()!; const b = pn(i.currentBatter!); const nx = (i as any).nextBatter ? pn((i as any).nextBatter) : null;
+    return `<div class="card pick-b"><h3>Over ${i.overNo + 1} of ${i.maxOvers} — batter on the pitch</h3><p><b>${esc(b?.name || '—')}</b> <small>${b?.gender === 'M' ? 'Gent' : 'Lady'} · ${esc(nm(i.battingTeam))}</small></p>${nx ? `<p class="hint">Next batter: ${esc(nx.name)}</p>` : ''}<button class="btn primary big" id="batok">Confirm batter, then choose bowler ▶</button></div>`;
+  }
   function batterPicker() {
     const no = curNo(); const bt = no === 3 ? setup.battingFirst : setup.teams.find(t => t !== setup.battingFirst)!; const i = st.innings[no - 1]; const used = i?.completedBatters || [];
     return `<div class="card pick-b"><h3>Super over — ${esc(nm(bt))} batter</h3><div class="bgrid">${setup.squads[bt].filter(p => !used.includes(p.id)).map(p => `<button class="btn bo" data-bt="${p.id}">${esc(p.name)} <small>${p.gender === 'M' ? 'Gent' : 'Lady'}</small></button>`).join('')}</div></div>`;
@@ -159,6 +201,7 @@ function console_(root: HTMLElement, id: string, fixture: any, teams: any[], loc
 
   function wire() {
     $$('[data-r]').forEach(b => b.addEventListener('click', () => submit({ runs: +b.dataset.r! })));
+    $('#batok')?.addEventListener('click', () => { const i = curInn(); if (i) batterOkKey = `${i.no}:${i.overNo}`; render(); });
     $$('[data-bw]').forEach(b => b.addEventListener('click', () => { chosenBowler = b.dataset.bw!; render(); }));
     $$('[data-bt]').forEach(b => b.addEventListener('click', () => { chosenBatter = b.dataset.bt!; chosenBowler = null; render(); }));
     $('#runner')?.addEventListener('click', () => { runnerOn = !runnerOn; render(); });
