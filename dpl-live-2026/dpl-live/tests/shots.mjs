@@ -1,0 +1,20 @@
+import { chromium, devices } from '/opt/npm-tools/node_modules/playwright/index.mjs';
+const out = process.argv[2]; const B = 'http://localhost:8799';
+const br = await chromium.launch();
+const errs = [];
+const phone = await br.newContext({ ...devices['Pixel 7'], deviceScaleFactor: 1 });
+const p = await phone.newPage(); p.on('pageerror', e => errs.push('pageerror ' + e.message)); p.on('console', m => { if (m.type() === 'error') errs.push('console ' + m.text()); });
+const shot = async (pg, n) => { await pg.waitForTimeout(700); await pg.screenshot({ path: `${out}/${n}.png`, fullPage: false }); };
+await p.goto(B + '/'); await shot(p, '01-home');
+await p.goto(B + '/#/match/L1'); await shot(p, '02-match-live');
+await p.click('[data-tab=card]'); await shot(p, '03-scorecard');
+await p.goto(B + '/#/table'); await shot(p, '04-table');
+await p.goto(B + '/#/stats'); await shot(p, '05-stats');
+// scorer
+await p.goto(B + '/#/login'); await p.fill('#u', 'scorer1'); await p.fill('#p', 'pass1234'); await p.click('button[type=submit]'); await p.waitForTimeout(800); await shot(p, '06-scorer-matches');
+await p.goto(B + '/#/score/match/L1'); await p.waitForTimeout(1200); await shot(p, '07-console');
+await p.click('#net'); await shot(p, '08-net-sheet'); await p.keyboard.press('Escape'); await p.mouse.click(10, 10);
+const tv = await br.newContext({ viewport: { width: 1920, height: 1080 } }); const t = await tv.newPage(); t.on('pageerror', e => errs.push('tv ' + e.message));
+await t.goto(B + '/#/tv/L1'); await shot(t, '09-tv');
+const desk = await br.newContext({ viewport: { width: 1280, height: 800 } }); const d = await desk.newPage(); await d.goto(B + '/'); await shot(d, '10-desktop-home');
+console.log('errors:', JSON.stringify(errs)); await br.close();
